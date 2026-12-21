@@ -56,6 +56,16 @@ Use Node.js 22.13 or newer. Run `npm ci` to install dependencies and the English
 2. Use `npm ci` as the build command and `npm start` as the start command. The server reads environment variables directly and loads a local `.env` only if present.
 3. Use `https://<your-service>.onrender.com/webhook` as the Meta callback URL. Opening the site root returns 404 by design.
 
+## Copy uploads to a PC
+
+Back up any existing Render uploads before redeploying. Render's default filesystem is temporary. For durable storage, mount a persistent disk at the server's `received/` directory.
+
+1. Create a private `.env.sync` in the project directory on your PC. Set `UPLOAD_SYNC_URL` to your HTTPS service origin and `UPLOAD_SYNC_TOKEN` to 64 random lowercase hexadecimal characters. Generate a token with `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`. Keep this file out of Git.
+2. Set the same `UPLOAD_SYNC_TOKEN` in Render's Environment settings and deploy the updated code. Anyone with this token can download all invoice images and PDFs. Without a valid configured token the download route stays disabled.
+3. Run `npm run sync` on your PC for one download or `npm run sync -- --watch` to check every minute until Ctrl+C. Polling can keep a Render service awake. The PC must be online during sync.
+
+Files go into the local `received/` directory. Sync skips existing filenames and leaves remote copies intact. It excludes OCR output and SQLite records. Files lost on Render before a sync cannot be recovered through this command.
+
 ## Starter limits
 
 Sessions and message IDs stay in memory for about 30 minutes. Restarting clears both. Use shared persistent storage before running multiple instances.

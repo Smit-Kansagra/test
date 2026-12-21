@@ -3,6 +3,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
 import { replyFor } from './bot.js'
 import { saveInvoice } from './media.js'
 import { queueExtraction } from './extraction.js'
+import { serveUploads } from './uploads.js'
 
 function validSignature(body, signature, secret) {
   if (!/^sha256=[a-f0-9]{64}$/.test(signature)) return false
@@ -21,6 +22,9 @@ export function createWebhook(config, send, save = saveInvoice, extract = queueE
       res.end(body)
     }
     const { pathname, searchParams } = new URL(req.url, 'http://localhost')
+    if (req.method === 'GET' && pathname.startsWith('/uploads/')) {
+      return serveUploads(req, res, pathname, config.UPLOAD_SYNC_TOKEN)
+    }
     if (pathname !== '/webhook') return finish(404)
     if (req.method === 'GET') {
       const verified = searchParams.get('hub.mode') === 'subscribe'

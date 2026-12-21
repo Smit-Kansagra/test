@@ -1,4 +1,7 @@
 import test from 'node:test'
+import { createServer } from 'node:http'
+import { serveUploads } from './uploads.js'
+import { syncUploads } from './sync.js'
 import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
 import { once } from 'node:events'
@@ -13,6 +16,31 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const text = body => ({ type: 'text', text: { body } })
+
+test('private upload sync copies only completed invoices once', async t => {
+  const remote = await mkdtemp(join(tmpdir(), 'sync-'))
+  const local = join(remote, 'local')
+  const token = 'a'.repeat(64)
+  const name = 'b'.repeat(64) + '.jpg'
+  const server = createServer((req, res) => serveUploads(req, res, req.url, token, remote))
+  t.after(async () => {
+    server.close()
+    await rm(remote, { recursive: true, force: true })
+  })
+  await writeFile(join(remote, name), 'photo')
+  await writeFile(join(remote, 'invoices.sqlite'), 'private')
+  await writeFile(join(remote, 'unfinished.part'), 'partial')
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const base = 'http://127.0.0.1:' + server.address().port
+  await assert.rejects(syncUploads(base, 'c'.repeat(64), local), /401/)
+  const headers = { Authorization: 'Bearer ' + token }
+  assert.equal((await fetch(base + '/uploads/invoices.sqlite', { headers })).status, 404)
+  assert.equal(await syncUploads(base, token, local), 1)
+  assert.equal(await syncUploads(base, token, local), 0)
+  assert.deepEqual(await readdir(local), [name])
+  assert.equal(await readFile(join(local, name), 'utf8'), 'photo')
+})
 const button = id => ({ type: 'interactive', interactive: { type: 'button_reply', button_reply: { id } } })
 
 test('only hi starts or restarts a chat and bye cancels', () => {
