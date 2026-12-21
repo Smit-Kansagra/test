@@ -29,16 +29,26 @@ export function text(body, state = null) {
 export function review(draft) {
   const { type, name, amount, date } = draft
   const version = token()
-  return buttons({ ...draft, phase: 'review', version }, [
+  const summary = [
     'Check your invoice',
     'Type: ' + type,
     'Name: ' + (name ?? 'Unknown'),
     'Amount: ' + (amount ?? 'Unknown'),
     'Date: ' + (date ?? 'Unknown'),
     '',
-    'To make changes, reply with one field per line, e.g. Name: Ravi, Amount: 120.50 or Date: 2026-12-21.',
+    'Tap Changes to edit the fields.',
     'Approve saves the displayed values. Unknown fields stay blank.'
-  ].join('\n'), ['Approve', 'Not approve'], ':' + version)
+  ].join('\n')
+  const output = 'PaddleOCR output\n' + draft.raw.replaceAll('\f', '\n')
+  const inline = !draft.version && output.length + summary.length + 2 <= 1024
+  const reply = buttons({ ...draft, phase: 'review', version },
+    inline ? output + '\n\n' + summary : summary,
+    ['Changes', 'Approve', 'Not approve'], ':' + version)
+  if (!inline && !draft.version) {
+    // Keep long OCR output separate from the interactive message.
+    reply.parts = output.match(/[\s\S]{1,2000}/gu)
+  }
+  return reply
 }
 
 function edit(state, body) {
@@ -69,6 +79,9 @@ export function replyFor(message, state) {
   const button = type === 'interactive' && interactive?.type === 'button_reply'
   const id = button ? interactive.button_reply?.id : input
   if (state.phase === 'review') {
+    if (button && id === 'changes:' + state.version) {
+      return text('Send only the fields you want to change, one per line. Example:\nName: Ravi\nAmount: 120.50\nDate: 2026-12-21', state)
+    }
     if (button && id === 'approve:' + state.version) {
       return { ...text('Invoice saved. Send hi to start again.'), approved: state }
     }
@@ -78,9 +91,10 @@ export function replyFor(message, state) {
     return body ? edit(state, body) : text('Use the buttons on your latest review.', state)
   }
   if (state.phase === 'waiting') {
+    if (state.processing) return text('Your invoice is queued or being read by PaddleOCR. Reference: ' + state.key, state)
     const photo = type === 'image' && message.image?.id
     const pdf = type === 'document' && message.document?.id && message.document.mime_type === 'application/pdf'
-    if (photo || pdf) return text(`Bill received for ${state.type}. We're processing your bill. Reference: ${state.key}`, state)
+    if (photo || pdf) return text(`Bill received for ${state.type}. Waiting for the local file in received. Reference: ${state.key}`, state)
     return text('Waiting for your invoice photo or PDF. Reference: ' + state.key, state)
   }
   const choice = choices.find(title => title.toLowerCase() === id)

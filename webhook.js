@@ -1,6 +1,8 @@
 import { createServer } from 'node:http'
 import { createHmac, timingSafeEqual } from 'node:crypto'
-import { join } from 'node:path'
+import { basename, join, parse } from 'node:path'
+import { watch } from 'node:fs'
+import { lstat } from 'node:fs/promises'
 import { replyFor, review, text } from './bot.js'
 import { parseInvoice, storeInvoice } from './invoices.js'
 import { queueExtraction, waitForInvoice } from './extraction.js'
@@ -39,7 +41,11 @@ export function createWebhook(config, send, {
     try {
       const path = await waitForInvoice(directory, state.key, active, interval)
       if (!path || !active()) return
+      state.processing = true
+      sessions.get(from).expiry = Infinity
+      console.info('Invoice stored in received:', basename(path), 'Queued for PaddleOCR.')
       const raw = await extract(path, active)
+      if (raw) console.info('PaddleOCR completed successfully:', basename(path))
       if (!active()) return
       const fields = parseInvoice(raw, state.type)
       if (fields.name?.length > 300) fields.name = null
@@ -51,7 +57,9 @@ export function createWebhook(config, send, {
     }
     await serialize(from, async () => {
       if (!active()) return
+      for (const part of reply.parts ?? []) await send(from, text(part).message)
       await send(from, reply.message)
+      if (reply.state) console.info('Meta accepted WhatsApp invoice review:', state.key)
       if (reply.state) sessions.set(from, { state: reply.state, expiry: Date.now() + ttl })
       else sessions.delete(from)
     })
@@ -123,7 +131,9 @@ export function createWebhook(config, send, {
                 }
                 await send(from, reply.message)
                 console.info('Meta accepted WhatsApp reply')
-                if (reply.state) sessions.set(from, { state: reply.state, expiry: Date.now() + ttl })
+                if (reply.state) sessions.set(from, {
+                  state: reply.state, expiry: reply.state.processing ? Infinity : Date.now() + ttl
+                })
                 else sessions.delete(from)
                 if (reply.state?.phase === 'waiting' && reply.state !== session.state) {
                   console.info('Place invoice in received with filename', reply.state.key, 'and original extension')
@@ -144,6 +154,25 @@ export function createWebhook(config, send, {
       console.error('Webhook processing failed. Check connectivity, Meta credentials and received folder permissions.')
       finish(502)
     }
+  })
+  // Report unmatched drops without guessing which chat owns the invoice.
+  server.once('listening', () => {
+    const warn = () => console.warn('Folder notifications unavailable. Matching invoices will still be checked.')
+    try {
+      const watcher = watch(directory, (event, name) => {
+        if (event !== 'rename' || !name || !/\.(jpe?g|png|pdf)$/i.test(name)) return
+        const key = parse(name).name
+        for (const { state, expiry } of sessions.values()) {
+          if (state.key === key && expiry > Date.now()) return
+        }
+        lstat(join(directory, name)).then(file => {
+          if (file.isFile()) console.warn('File stored in received:', JSON.stringify(name),
+            'No matching WhatsApp session. Use the reference printed by this server.')
+        }).catch(error => { if (error.code !== 'ENOENT') warn() })
+      })
+      watcher.on('error', warn)
+      server.once('close', () => watcher.close())
+    } catch { warn() }
   })
   const cleanup = setInterval(() => {
     const now = Date.now()

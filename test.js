@@ -62,7 +62,7 @@ test('each choice prompts for an invoice and accepts photos', () => {
     const done = replyFor({ type: 'image', image: { id: 'photo' } }, reply.state)
     assert.equal(done.state, reply.state)
     assert.ok(done.message.text.body.includes(title))
-    assert.match(done.message.text.body, /We're processing your bill\./)
+    assert.match(done.message.text.body, /Waiting for the local file/)
   }
 })
 
@@ -122,36 +122,46 @@ test('webhook verifies challenges and signatures, isolates chats and ignores ret
   assert.match(sent[1].body.text.body, /Return selected/)
   assert.match(sent[2].body.text.body, /photo or PDF/)
   assert.match(sent[3].body.text.body, /received for Return/)
-  assert.match(sent[3].body.text.body, /We're processing your bill\./)
+  assert.match(sent[3].body.text.body, /Waiting for the local file/)
   assert.deepEqual(queued, [])
-  async function drop() {
+  async function drop(extra = '') {
     const key = sent.at(-1).body.text.body.match(/Reference: (\w+)/)[1]
     const count = sent.length
     const path = join(directory, key + '.PDF')
-    await writeFile(path, 'Customer: Ana\nTotal: 45.00\nDate: 21/12/2026')
-    for (let i = 0; i < 100 && sent.length === count; i++) await delay(10)
+    const raw = 'Customer: Ana\nTotal: 45.00\nDate: 21/12/2026' + extra
+    await writeFile(path, raw)
+    for (let i = 0; i < 100 && !sent.at(-1).body.interactive; i++) await delay(10)
+    if (extra) {
+      const parts = sent.slice(count, -1)
+      assert.ok(parts.every(p => p.to === 'A' && p.body.text.body.length <= 4096))
+      assert.equal(parts.map(p => p.body.text.body).join(''), 'PaddleOCR output\n' + raw)
+    }
     assert.equal(queued.at(-1), path)
     assert.equal(sent.at(-1).to, 'A')
     return sent.at(-1).body.interactive
   }
   const first = await drop()
   assert.match(first.body.text, /Type: Return\nName: Ana\nAmount: 45.00\nDate: 2026-12-21/)
-  assert.deepEqual(first.action.buttons.map(b => b.reply.title), ['Approve', 'Not approve'])
-  const approve = button(first.action.buttons[0].reply.id)
+  assert.match(first.body.text, /PaddleOCR output\nCustomer: Ana/)
+  assert.deepEqual(first.action.buttons.map(b => b.reply.title), ['Changes', 'Approve', 'Not approve'])
+  const approve = button(first.action.buttons[1].reply.id)
   assert.equal(rows().length, 0)
   await post('7', 'B', approve)
-  await post('8', 'A', button(first.action.buttons[1].reply.id))
+  await post('8', 'A', button(first.action.buttons[2].reply.id))
+  assert.match(sent.at(-1).body.text.body, /discarded/)
   await post('9', 'A', approve)
   assert.equal(rows().length, 0)
   await post('10', 'A', 'hi')
   await post('11', 'A', 'Sell')
-  const second = await drop()
+  const second = await drop('\n' + 'item '.repeat(1100))
+  await post('change', 'A', button(second.action.buttons[0].reply.id))
+  assert.match(sent.at(-1).body.text.body, /one per line/)
   await post('12', 'A', 'Name: Ravi\nAmount: 55.5\nDate: 2026-12-20')
   const edited = sent.at(-1).body.interactive
   assert.match(edited.body.text, /Name: Ravi\nAmount: 55.50\nDate: 2026-12-20/)
-  await post('13', 'A', button(second.action.buttons[0].reply.id))
+  await post('13', 'A', button(second.action.buttons[1].reply.id))
   assert.equal(rows().length, 0)
-  const save = button(edited.action.buttons[0].reply.id)
+  const save = button(edited.action.buttons[1].reply.id)
   await Promise.all([post('14', 'A', save), post('14', 'A', save)])
   await post('15', 'A', save)
   assert.equal(rows().length, 1)

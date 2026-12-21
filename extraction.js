@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { readdir, lstat } from 'node:fs/promises'
-import { join, parse } from 'node:path'
+import { basename, join, parse } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 
@@ -30,7 +30,7 @@ export async function extractInvoice(path) {
   if (!file.isFile() || file.size > 25 * 1024 * 1024) throw new Error('Invalid invoice file or size')
   const { stdout } = await run(process.env.OCR_PYTHON || 'python',
     ['-B', join(import.meta.dirname, 'paddle_ocr.py'), path], {
-      windowsHide: true, timeout: 600_000, killSignal: 'SIGKILL',
+      windowsHide: true,
       env: { ...process.env, HF_HUB_OFFLINE: '1' }, maxBuffer: 4 * 1024 * 1024
     })
   const text = JSON.parse(stdout)
@@ -40,7 +40,11 @@ export async function extractInvoice(path) {
 
 // Keep OCR off the webhook request and run only one model at a time.
 export function queueExtraction(path, active) {
-  const job = pending.then(() => active() ? extractInvoice(path) : undefined)
+  const job = pending.then(() => {
+    if (!active()) return
+    console.info('PaddleOCR started:', basename(path))
+    return extractInvoice(path)
+  })
   pending = job.catch(() => {})
   return job
 }
