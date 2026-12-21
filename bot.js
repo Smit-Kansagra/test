@@ -31,6 +31,7 @@ export function review(draft) {
   const version = token()
   const summary = [
     'Check your invoice',
+    'Reference: ' + draft.key,
     'Type: ' + type,
     'Name: ' + (name ?? 'Unknown'),
     'Amount: ' + (amount ?? 'Unknown'),

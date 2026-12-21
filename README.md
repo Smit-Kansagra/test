@@ -2,7 +2,7 @@
 
 ## Manual intake
 
-Run the webhook on the computer with the model and the received folder. A separate Render instance cannot see files on your PC.
+Run the bot on the computer with the model and the received folder. Use either a direct webhook tunnel or the Render relay below. A separate Render instance running the bot independently cannot see files on your PC.
 
 1. Send `hi` on WhatsApp and select Purchase, Sell or Return. The bot gives a unique reference for this chat. The server also prints it.
 2. Manually copy the invoice into `received/` beside `server.js`. Use the reference as the filename, for example `received/90a1bc23d45ef678.pdf`. Keep the original extension (.jpg, .jpeg, .png or .pdf). For slow copies, use a temporary extension and rename after the copy completes. Use one file per reference.
@@ -19,7 +19,14 @@ Run the webhook on the computer with the model and the received folder. A separa
 
 Local PaddleOCR-VL-1.6 reads images and rendered PDF pages. The worker handles one file at a time, up to 25 MiB and 25 pages, with no OCR timeout. A stalled job can block later invoices. Labeled supplier or customer names, totals and dates are parsed from OCR text. Numeric dates default to day first unless the year comes first. Missing fields show as Unknown and save as NULL. Amounts use decimal text with two fractional digits. Approval saves the reviewed fields, original OCR text and unique filename. No draft text files are created. Keep the entire folder private.
 
-Waiting and review sessions expire after 30 minutes of inactivity. The timer pauses while an invoice is queued or being read. Server restarts clear all sessions. To retry, start a new chat and use its new reference. A new reference counts as a new invoice, even for identical contents.
+Waiting and review sessions expire after 30 minutes of inactivity. The timer pauses while an invoice is queued or being read. SQLite holds the current session per sender across restarts, including unapproved review data until the session ends. Sending hi cancels that sender's previous job and replaces their session. Use the new reference after selecting the invoice type. A new reference counts as a new invoice, even for identical contents.
+
+## When Meta sends webhooks to Render
+
+1. Deploy this version on Render. Set `WHATSAPP_RELAY=1` there only. Set `UPLOAD_SYNC_TOKEN` to the same private 64-character lowercase hexadecimal token in the PC's `.env.sync`. Anyone with this token can read and acknowledge pending WhatsApp deliveries. Keep it private.
+2. Keep the Meta callback pointed at the Render service's `/webhook`. Use a single relay instance. Render queues signed events in SQLite for up to 30 minutes. Ephemeral storage may lose pending events on redeploy.
+3. On the PC, set `UPLOAD_SYNC_URL` in `.env.sync` to the trusted HTTPS Render origin. Use the same Meta app secret and phone number ID in the PC's `.env`. Run `npm run start:relay` in place of `npm start`. The PC verifies Meta signatures, manages chats, reads files and replies directly through Meta. Keep one PC connected.
+4. Send `hi` after switching. Confirm the PC prints the WhatsApp reference after you select a type. Rename the existing invoice to match that new reference. References created on an earlier server cannot identify a sender on this PC.
 
 ## Run locally
 

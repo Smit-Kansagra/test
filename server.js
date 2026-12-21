@@ -1,5 +1,5 @@
 import { createWebhook } from './webhook.js'
-import { openInvoices } from './invoices.js'
+import { pollRelay } from './relay.js'
 
 try {
   process.loadEnvFile('.env')
@@ -39,5 +39,15 @@ async function send(to, message) {
 }
 
 const port = Number(config.PORT || 3000)
-openInvoices().close()
-createWebhook(config, send).listen(port, () => console.log(`Webhook listening on port ${port} at /webhook`))
+const server = createWebhook(config, send)
+server.listen(port, () => {
+  console.log(`Webhook listening on port ${port} at /webhook`)
+  if (process.argv.includes('--pull') && config.WHATSAPP_RELAY !== '1') {
+    const controller = new AbortController()
+    server.once('close', () => controller.abort())
+    pollRelay(config, server.address().port, controller.signal).catch(error => {
+      console.error(error.message)
+      server.close()
+    })
+  }
+})

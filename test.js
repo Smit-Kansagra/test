@@ -7,6 +7,7 @@ import { createHmac } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { once } from 'node:events'
 import { createWebhook } from './webhook.js'
+import { relayOnce } from './relay.js'
 import { replyFor } from './bot.js'
 import { saveInvoice } from './media.js'
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
@@ -72,6 +73,7 @@ test('webhook verifies challenges and signatures, isolates chats and ignores ret
   const db = openInvoices(directory)
   const rows = () => db.prepare('SELECT * FROM invoices').all()
   t.after(async () => {
+    if (server.listening) await new Promise(resolve => server.close(resolve))
     db.close()
     await rm(directory, { recursive: true, force: true })
   })
@@ -87,7 +89,6 @@ test('webhook verifies challenges and signatures, isolates chats and ignores ret
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
-  t.after(() => server.close())
   const url = `http://127.0.0.1:${server.address().port}/webhook`
   const challenge = url + '?hub.mode=subscribe&hub.challenge=42&hub.verify_token='
   assert.equal(await (await fetch(challenge + 'verify')).text(), '42')
@@ -170,6 +171,81 @@ test('webhook verifies challenges and signatures, isolates chats and ignores ret
   assert.equal(rows()[0].date, '2026-12-20')
   assert.equal(rows()[0].type, 'Sell')
   assert.match(rows()[0].extracted_text, /Ana/)
+})
+
+test('relay preserves references across restarts and hi cancels only the previous sender job', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'relay-'))
+  const directory = join(root, 'pc')
+  const token = 'a'.repeat(64)
+  const config = { META_APP_SECRET: 'test', WHATSAPP_PHONE_NUMBER_ID: '123' }
+  const sent = []
+  const servers = []
+  const close = server => new Promise(resolve => server.close(resolve))
+  t.after(async () => {
+    for (const server of servers) if (server.listening) await close(server)
+    await rm(root, { recursive: true, force: true })
+  })
+  async function listen(server) {
+    servers.push(server)
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    return 'http://127.0.0.1:' + server.address().port
+  }
+  const origin = await listen(createWebhook({ ...config, WHATSAPP_RELAY: '1', UPLOAD_SYNC_TOKEN: token },
+    () => assert.fail('Relay cannot reply'), { directory: join(root, 'remote') }))
+  let started
+  const pc = () => createWebhook(config, (to, message) => sent.push({ to, message }), {
+    directory, interval: 5,
+    async extract(path, active, signal) {
+      const raw = await readFile(path, 'utf8')
+      if (raw === 'cancel') {
+        started = signal
+        await once(signal, 'abort')
+      }
+      return raw
+    }
+  })
+  let local = await listen(pc())
+  const pull = () => relayOnce(origin, token, local)
+  async function post(id, from, body) {
+    const value = { metadata: { phone_number_id: '123' }, messages: [{ id, from, ...text(body) }] }
+    const data = JSON.stringify({ entry: [{ changes: [{ value }] }] })
+    const signature = createHmac('sha256', 'test').update(data).digest('hex')
+    const response = await fetch(origin + '/webhook', {
+      method: 'POST', body: data, headers: { 'x-hub-signature-256': 'sha256=' + signature }
+    })
+    assert.equal(response.status, 200)
+    assert.equal(await pull(), true)
+  }
+  const key = () => sent.at(-1).message.text.body.match(/Reference: (\w+)/)[1]
+  assert.equal((await fetch(origin + '/relay')).status, 401)
+  await post('1', 'A', 'hi')
+  await post('2', 'A', 'Purchase')
+  const old = key()
+  await post('3', 'B', 'hi')
+  await post('4', 'B', 'Sell')
+  const other = key()
+  await close(servers.at(-1))
+  local = await listen(pc())
+  await post('1', 'A', 'hi')
+  assert.equal(sent.length, 4)
+  await writeFile(join(directory, old + '.jpeg'), 'cancel')
+  for (let i = 0; i < 100 && !started; i++) await delay(10)
+  await post('5', 'A', 'hi')
+  assert.equal(started.aborted, true)
+  await post('6', 'A', 'Return')
+  const current = key()
+  assert.notEqual(current, old)
+  await writeFile(join(directory, current.toUpperCase() + '.JPEG'), 'Customer: Ravi')
+  await writeFile(join(directory, other + '.jpg'), 'Customer: Ana')
+  for (let i = 0; i < 100 && sent.length < 8; i++) await delay(10)
+  assert.equal(sent.length, 8)
+  const reviews = new Map(sent.slice(6).map(({ to, message }) => [to, message.interactive.body.text]))
+  assert.match(reviews.get('A'), /Type: Return\nName: Ravi/)
+  assert.ok(reviews.get('A').includes('Reference: ' + current))
+  assert.match(reviews.get('B'), /Type: Sell\nName: Ana/)
+  assert.ok(reviews.get('B').includes('Reference: ' + other))
+  assert.equal(await pull(), false)
 })
 
 test('downloads invoices, reuses paths on retry and removes incomplete files', async t => {
