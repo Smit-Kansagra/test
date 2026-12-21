@@ -184,6 +184,11 @@ export function createWebhook(config, send, {
       finish(200)
     } catch (error) {
       if (error instanceof SyntaxError) return finish(400)
+      if (error.metaCode === 131005) {
+        console.error('Meta denied WhatsApp messaging access (131005). Run npm run check:whatsapp.')
+        res.setHeader('X-Meta-Error-Code', '131005')
+        return finish(502)
+      }
       console.error('Webhook processing failed. Check connectivity, Meta credentials and received folder permissions.')
       finish(502)
     }

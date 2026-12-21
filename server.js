@@ -34,6 +34,9 @@ async function send(to, message) {
     const data = await response.json().catch(() => null)
     const code = data?.error?.code
     console.error('Meta returned HTTP', response.status, 'Meta code', Number.isInteger(code) ? code : 'unknown')
+    if (code === 131005) {
+      throw Object.assign(new Error('Meta denied WhatsApp messaging access'), { metaCode: code })
+    }
     throw new Error('Message delivery failed')
   }
 }

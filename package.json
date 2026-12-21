@@ -9,6 +9,7 @@
     "start": "node server.js",
     "start:relay": "node --env-file=.env.sync server.js --pull",
     "check:relay": "node --env-file=.env.sync --env-file=.env check-relay.js",
+    "check:whatsapp": "node --env-file=.env.sync --env-file=.env check-whatsapp.js",
     "sync": "node --env-file=.env.sync sync.js",
     "test": "node test.js"
   },

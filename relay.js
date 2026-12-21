@@ -57,6 +57,9 @@ export async function relayOnce(origin, token, local, signal) {
   if (result.status === 403) {
     throw new Error('Local signature rejected. Copy META_APP_SECRET from Render into .env, then restart npm run start:relay. Event remains queued.')
   }
+  if (result.headers.get('x-meta-error-code') === '131005') {
+    throw Object.assign(new Error('Meta denied sending (131005). Relay stopped without acknowledging the event. Run npm run check:whatsapp, resolve the account issue and restart npm run start:relay.'), { metaCode: 131005 })
+  }
   if (!result.ok) throw new Error('Local webhook HTTP ' + result.status)
   const ack = await fetch(origin + '/relay/' + id, {
     headers: { authorization: 'Bearer ' + token }, redirect: 'error', signal, method: 'DELETE'
@@ -76,6 +79,7 @@ export async function pollRelay(config, port, signal) {
       if (await relayOnce(url.origin, config.UPLOAD_SYNC_TOKEN, 'http://127.0.0.1:' + port, signal)) continue
     } catch (error) {
       if (signal.aborted) return
+      if (error.metaCode === 131005) throw error
       console.error('WhatsApp relay unavailable:', error.message)
       await delay(8000)
     }

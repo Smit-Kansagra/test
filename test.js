@@ -222,6 +222,13 @@ test('relay preserves references across restarts and hi cancels only the previou
       await assert.rejects(relayOnce(origin, token, wrongUrl), /Local signature rejected/)
       await close(wrong)
       servers.pop()
+      const blocked = createWebhook(config, () => {
+        throw Object.assign(new Error('Denied'), { metaCode: 131005 })
+      }, { directory: join(root, 'blocked') })
+      const blockedUrl = await listen(blocked)
+      await assert.rejects(relayOnce(origin, token, blockedUrl), { metaCode: 131005 })
+      await close(blocked)
+      servers.pop()
     }
     assert.equal(await pull(), true)
   }
