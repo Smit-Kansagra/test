@@ -40,6 +40,7 @@ export async function saveInvoice(config, attachment, messageId, directory = joi
       throw new Error('Incomplete invoice download')
     }
     await rename(temporary, destination)
+    return destination
   } finally {
     await rm(temporary, { force: true })
   }

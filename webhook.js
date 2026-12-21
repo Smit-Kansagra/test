@@ -2,6 +2,7 @@ import { createServer } from 'node:http'
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { replyFor } from './bot.js'
 import { saveInvoice } from './media.js'
+import { queueExtraction } from './extraction.js'
 
 function validSignature(body, signature, secret) {
   if (!/^sha256=[a-f0-9]{64}$/.test(signature)) return false
@@ -9,7 +10,7 @@ function validSignature(body, signature, secret) {
   return timingSafeEqual(expected, Buffer.from(signature.slice(7), 'hex'))
 }
 
-export function createWebhook(config, send, save = saveInvoice) {
+export function createWebhook(config, send, save = saveInvoice, extract = queueExtraction) {
   const sessions = new Map()
   const processed = new Map()
   const pending = new Map()
@@ -68,7 +69,10 @@ export function createWebhook(config, send, save = saveInvoice) {
               const reply = replyFor(message, session?.expiry > Date.now() ? session.state : null)
               if (reply) {
                 console.info('Preparing WhatsApp reply')
-                if (reply.attachment) await save(config, reply.attachment, id)
+                if (reply.attachment) {
+                  const path = await save(config, reply.attachment, id)
+                  extract(path, session.state)
+                }
                 await send(from, reply.message)
                 console.info('Meta accepted WhatsApp reply')
                 if (reply.state) sessions.set(from, { state: reply.state, expiry: Date.now() + ttl })

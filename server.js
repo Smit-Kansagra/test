@@ -1,4 +1,5 @@
 import { createWebhook } from './webhook.js'
+import { openInvoices } from './invoices.js'
 
 try {
   process.loadEnvFile('.env')
@@ -38,4 +39,5 @@ async function send(to, message) {
 }
 
 const port = Number(config.PORT || 3000)
+openInvoices().close()
 createWebhook(config, send).listen(port, () => console.log(`Webhook listening on port ${port} at /webhook`))
