@@ -9,7 +9,7 @@ import { queueExtraction, waitForInvoice } from './extraction.js'
 import { serveUploads } from './uploads.js'
 import { createRelay } from './relay.js'
 
-function validSignature(body, signature, secret) {
+export function validSignature(body, signature, secret) {
   if (!/^sha256=[a-f0-9]{64}$/.test(signature)) return false
   const expected = createHmac('sha256', secret).update(body).digest()
   return timingSafeEqual(expected, Buffer.from(signature.slice(7), 'hex'))

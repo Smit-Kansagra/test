@@ -36,19 +36,31 @@ export function createRelay(db, token) {
   }
 }
 
-export async function relayOnce(origin, token, local, signal) {
+export async function readDelivery(origin, token, signal) {
   const options = { headers: { authorization: 'Bearer ' + token }, redirect: 'error', signal }
   const response = await fetch(origin + '/relay', options)
-  if (response.status === 204) return false
+  if (response.status === 204) return null
   if (!response.ok) throw new Error('Relay HTTP ' + response.status)
   const { id, signature, body } = await response.json()
   if (!Number.isSafeInteger(id)) throw new Error('Invalid relay delivery')
+  return { id, signature, body }
+}
+
+export async function relayOnce(origin, token, local, signal) {
+  const delivery = await readDelivery(origin, token, signal)
+  if (!delivery) return false
+  const { id, signature, body } = delivery
   // Local webhook verifies the original Meta signature before touching any session.
   const result = await fetch(local + '/webhook', {
     method: 'POST', headers: { 'x-hub-signature-256': signature }, body, redirect: 'error', signal
   })
+  if (result.status === 403) {
+    throw new Error('Local signature rejected. Copy META_APP_SECRET from Render into .env, then restart npm run start:relay. Event remains queued.')
+  }
   if (!result.ok) throw new Error('Local webhook HTTP ' + result.status)
-  const ack = await fetch(origin + '/relay/' + id, { ...options, method: 'DELETE' })
+  const ack = await fetch(origin + '/relay/' + id, {
+    headers: { authorization: 'Bearer ' + token }, redirect: 'error', signal, method: 'DELETE'
+  })
   if (!ack.ok) throw new Error('Relay acknowledgement HTTP ' + ack.status)
   return true
 }

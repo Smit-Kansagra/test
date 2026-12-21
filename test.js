@@ -207,7 +207,7 @@ test('relay preserves references across restarts and hi cancels only the previou
   })
   let local = await listen(pc())
   const pull = () => relayOnce(origin, token, local)
-  async function post(id, from, body) {
+  async function post(id, from, body, checkMismatch = false) {
     const value = { metadata: { phone_number_id: '123' }, messages: [{ id, from, ...text(body) }] }
     const data = JSON.stringify({ entry: [{ changes: [{ value }] }] })
     const signature = createHmac('sha256', 'test').update(data).digest('hex')
@@ -215,11 +215,20 @@ test('relay preserves references across restarts and hi cancels only the previou
       method: 'POST', body: data, headers: { 'x-hub-signature-256': 'sha256=' + signature }
     })
     assert.equal(response.status, 200)
+    if (checkMismatch) {
+      const wrong = createWebhook({ ...config, META_APP_SECRET: 'wrong' },
+        () => assert.fail('Unverified message must not trigger a reply'), { directory: join(root, 'wrong') })
+      const wrongUrl = await listen(wrong)
+      await assert.rejects(relayOnce(origin, token, wrongUrl), /Local signature rejected/)
+      await close(wrong)
+      servers.pop()
+    }
     assert.equal(await pull(), true)
   }
   const key = () => sent.at(-1).message.text.body.match(/Reference: (\w+)/)[1]
   assert.equal((await fetch(origin + '/relay')).status, 401)
-  await post('1', 'A', 'hi')
+  await post('1', 'A', 'hi', true)
+  assert.deepEqual(sent[0].message.interactive.action.buttons.map(b => b.reply.title), ['Purchase', 'Sell', 'Return'])
   await post('2', 'A', 'Purchase')
   const old = key()
   await post('3', 'B', 'hi')

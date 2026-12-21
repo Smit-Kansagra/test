@@ -28,6 +28,10 @@ Waiting and review sessions expire after 30 minutes of inactivity. The timer pau
 3. On the PC, set `UPLOAD_SYNC_URL` in `.env.sync` to the trusted HTTPS Render origin. Use the same Meta app secret and phone number ID in the PC's `.env`. Run `npm run start:relay` in place of `npm start`. The PC verifies Meta signatures, manages chats, reads files and replies directly through Meta. Keep one PC connected.
 4. Send `hi` after switching. Confirm the PC prints the WhatsApp reference after you select a type. Rename the existing invoice to match that new reference. References created on an earlier server cannot identify a sender on this PC.
 
+### Local webhook HTTP 403
+
+Stop the local relay with Ctrl+C. Copy the existing Render `META_APP_SECRET` into the same setting in the PC's private `.env` file. The numeric Meta App ID and the webhook verify token are separate settings. Run `npm run check:relay` to verify the oldest queued delivery without sending a reply or removing it. If the queue is empty, send `hi` and repeat the check. After verification, run `npm run start:relay` to process pending messages. A 401 from the relay itself means you should check `UPLOAD_SYNC_TOKEN` in `.env.sync`.
+
 ## Run locally
 
 Use Node.js 22.13 or newer and run `npm ci`. Install Python dependencies with `python -m pip install -r requirements.txt`. Put the complete model including model.safetensors in `PaddleOCR-VL-1.6/` beside the server. Set `OCR_PYTHON` in .env to the full path of the Python interpreter with the dependencies, or leave it unset to use python. The worker uses CUDA when available and otherwise uses CPU.
