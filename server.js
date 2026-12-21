@@ -1,18 +1,24 @@
 import { createWebhook } from './webhook.js'
 
+try {
+  process.loadEnvFile('.env')
+} catch (error) {
+  if (error.code !== 'ENOENT') throw error
+}
+
 const config = process.env
 const required = ['WHATSAPP_ACCESS_TOKEN', 'WHATSAPP_PHONE_NUMBER_ID', 'META_APP_SECRET',
   'WEBHOOK_VERIFY_TOKEN', 'GRAPH_API_VERSION']
 const missing = required.filter(key => !config[key]?.trim())
 if (missing.length) {
-  console.error('Fill in .env before starting. Missing', missing.join(', '))
+  console.error('Missing required environment variables:', missing.join(', '))
   process.exit(1)
 }
 if (!/^v\d+\.\d+$/.test(config.GRAPH_API_VERSION) || !/^\d+$/.test(config.WHATSAPP_PHONE_NUMBER_ID)) {
-  throw new Error('Check GRAPH_API_VERSION and WHATSAPP_PHONE_NUMBER_ID in .env')
+  throw new Error('Check GRAPH_API_VERSION and WHATSAPP_PHONE_NUMBER_ID')
 }
 
-async function send(to, body) {
+async function send(to, message) {
   const url = `https://graph.facebook.com/${config.GRAPH_API_VERSION}/${config.WHATSAPP_PHONE_NUMBER_ID}/messages`
   const response = await fetch(url, {
     method: 'POST',
@@ -20,7 +26,7 @@ async function send(to, body) {
       Authorization: `Bearer ${config.WHATSAPP_ACCESS_TOKEN}`,
       'Content-Type': 'application/json'
     },
-    body: JSON.stringify({ messaging_product: 'whatsapp', to, type: 'text', text: { body } }),
+    body: JSON.stringify({ messaging_product: 'whatsapp', to, ...message }),
     signal: AbortSignal.timeout(8000)
   })
   if (!response.ok) {

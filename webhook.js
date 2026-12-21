@@ -1,6 +1,7 @@
 import { createServer } from 'node:http'
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { replyFor } from './bot.js'
+import { saveInvoice } from './media.js'
 
 function validSignature(body, signature, secret) {
   if (!/^sha256=[a-f0-9]{64}$/.test(signature)) return false
@@ -8,7 +9,7 @@ function validSignature(body, signature, secret) {
   return timingSafeEqual(expected, Buffer.from(signature.slice(7), 'hex'))
 }
 
-export function createWebhook(config, send) {
+export function createWebhook(config, send, save = saveInvoice) {
   const sessions = new Map()
   const processed = new Map()
   const pending = new Map()
@@ -45,16 +46,17 @@ export function createWebhook(config, send) {
         for (const { value } of entry.changes ?? []) {
           if (value?.metadata?.phone_number_id !== config.WHATSAPP_PHONE_NUMBER_ID) continue
           for (const message of value.messages ?? []) {
-            const { id, from, type, text } = message
-            if (!id || !from || type !== 'text' || typeof text?.body !== 'string') continue
+            const { id, from } = message
+            if (!id || !from) continue
             // Serialize deliveries for each sender, including concurrent retries.
             const task = (pending.get(from) ?? Promise.resolve()).then(async () => {
               if (processed.has(id)) return
-              const input = text.body.trim()
-              const reply = replyFor(input, sessions.get(from) > Date.now())
+              const session = sessions.get(from)
+              const reply = replyFor(message, session?.expiry > Date.now() ? session.state : null)
               if (reply) {
-                await send(from, reply.text)
-                if (reply.active) sessions.set(from, Date.now() + ttl)
+                if (reply.attachment) await save(config, reply.attachment, id)
+                await send(from, reply.message)
+                if (reply.state) sessions.set(from, { state: reply.state, expiry: Date.now() + ttl })
                 else sessions.delete(from)
               }
               processed.set(id, Date.now() + ttl)
@@ -71,14 +73,14 @@ export function createWebhook(config, send) {
       finish(200)
     } catch (error) {
       if (error instanceof SyntaxError) return finish(400)
-      console.error('Webhook processing failed. Check connectivity and Meta credentials.')
+      console.error('Webhook processing failed. Check connectivity, Meta credentials and received folder permissions.')
       finish(502)
     }
   })
   const cleanup = setInterval(() => {
-    for (const map of [sessions, processed]) {
-      for (const [key, expiry] of map) if (expiry <= Date.now()) map.delete(key)
-    }
+    const now = Date.now()
+    for (const [from, session] of sessions) if (session.expiry <= now) sessions.delete(from)
+    for (const [id, expiry] of processed) if (expiry <= now) processed.delete(id)
   }, 60_000).unref()
   server.on('close', () => clearInterval(cleanup))
   return server
