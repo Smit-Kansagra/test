@@ -1,40 +1,38 @@
-# WhatsApp chatbot starter
+# WhatsApp invoice review
 
-## Tasks completed
+## Manual intake
 
-- Built a Node.js server for Meta WhatsApp Cloud API using only built-in modules.
-- Added webhook verification and signature checks in `webhook.js`. The bot ignores delivery updates and other phone number IDs.
-- Send `hi` to see **Purchase**, **Sell**, and **Return**. Tap a button or type its label. The bot asks for an invoice photo or PDF. Send `bye` to cancel or `hi` to restart.
-- The bot downloads JPEG, PNG and PDF invoices to `received/` beside `server.js` before confirming receipt. Filenames use a hash of the WhatsApp message ID so retries reuse the same path. Git ignores this folder. Keep it private and mount persistent storage there if the host uses an ephemeral filesystem.
-- Added local settings in `.env`, a shareable `.env.example` and Git exclusions for secrets.
-- Tested the conversation and webhook locally with simulated delivery. Both tests passed. Live WhatsApp delivery remains unverified.
+Run the webhook on the computer with the model and the received folder. A separate Render instance cannot see files on your PC.
 
-## Invoice text extraction
+1. Send `hi` on WhatsApp and select Purchase, Sell or Return. The bot gives a unique reference for this chat. The server also prints it.
+2. Manually copy the invoice into `received/` beside `server.js`. Use the reference as the filename, for example `received/90a1bc23d45ef678.pdf`. Keep the original extension (.jpg, .jpeg, .png or .pdf). For slow copies, use a temporary extension and rename after the copy completes. Use one file per reference.
+3. The bot checks automatically after selection. Sending an attachment is optional. It acknowledges WhatsApp attachments without downloading them. Files with unrelated names are ignored to avoid sending invoices to the wrong chat.
+4. Check the type, name, amount and date against the original. To change fields, send one or more lines like these in one message.
 
-After saving each upload, the server queues local extraction and confirms receipt without waiting for OCR. Look for UTF-8 text beside the original, for example `received/<hash>.jpg.txt` or `received/<hash>.pdf.txt`. Keep both files private. The bot sends only the receipt confirmation to WhatsApp.
+   ```text
+   Name: Ravi
+   Amount: 1250.50
+   Date: 2026-12-21
+   ```
 
-PDF.js reads embedded text on each page. Tesseract.js uses the bundled English model for photos and PDF pages without text. Pages are separated by form feeds. A page containing both embedded text and a scanned image may omit the image text. Check totals and invoice numbers against the original.
+5. Tap **Approve** on the latest review to insert one row into `received/invoices.sqlite`. **Not approve** discards the draft. Both leave the original file in place. Send `hi` to restart or `bye` to cancel.
 
-The server processes one invoice at a time. Extraction accepts up to 25 MiB and 25 PDF pages, with a two-minute timeout per file. Failure or empty output leaves the original and logs its path. Restarting drops queued work. To retry locally, run `node ocr.js received/example.pdf received/example.pdf.txt` with the actual paths. The command requires a new output file.
+Local PaddleOCR-VL-1.6 reads images and rendered PDF pages. The worker handles one file at a time, up to 25 MiB, 25 pages and ten minutes per file. Labeled supplier or customer names, totals and dates are parsed from OCR text. Numeric dates default to day first unless the year comes first. Missing fields show as Unknown and save as NULL. Amounts use decimal text with two fractional digits. Approval saves the reviewed fields, original OCR text and unique filename. No draft text files are created. Keep the entire folder private.
 
-## SQLite invoices
-
-The server creates `received/invoices.sqlite` at startup. After successful extraction, it inserts one row in `invoices` per upload. The hashed filename (`source`) prevents duplicate rows on webhook retries. The standalone OCR command only writes text.
-
-- `type` comes from the WhatsApp selection (Sell, Purchase or Return).
-- `name` uses a labeled supplier for Purchase or customer for Sell and Return, with a generic Name fallback.
-- `amount` stores the labeled invoice total as decimal text with two fractional digits to preserve precision.
-- `date` stores YYYY-MM-DD. Numeric dates default to day first unless the four-digit year comes first.
-- `extracted_text` preserves the full text for review. Unrecognized fields remain NULL.
-
-Check parsed fields against the invoice before using them. Keep the database private and mount persistent storage for the entire `received/` directory.
+Drafts expire after 30 minutes of inactivity or server restart. To retry, start a new chat and use its new reference. A new reference counts as a new invoice, even for identical contents.
 
 ## Run locally
 
-Use Node.js 22.13 or newer. Run `npm ci` to install dependencies and the English model.
+Use Node.js 22.13 or newer and run `npm ci`. Install Python dependencies with `python -m pip install -r requirements.txt`. Put the complete model including model.safetensors in `PaddleOCR-VL-1.6/` beside the server. Set `OCR_PYTHON` in .env to the full path of the Python interpreter with the dependencies, or leave it unset to use python. The worker uses CUDA when available and otherwise uses CPU.
 
-1. Open `.env`. If you cloned the project, copy `.env.example` to `.env` first.
-2. Fill in the settings below. Keep credentials private.
+Run `npm test` for simulated webhook and database tests. To include real model inference in PowerShell, run the following commands.
+
+```powershell
+$env:TEST_OCR='1'
+node --env-file=.env test.js
+```
+
+Create a private .env file with these settings.
 
 | Setting | Value |
 | --- | --- |
@@ -45,29 +43,7 @@ Use Node.js 22.13 or newer. Run `npm ci` to install dependencies and the English
 | GRAPH_API_VERSION | Required. Match the version used by your Meta app, for example `v24.0`. |
 | PORT | Local HTTP port, default 3000 |
 
-3. Run `npm test` to test without credentials. Run `npm start` to start the configured server.
-4. Expose port 3000 through a public HTTPS tunnel or deploy the server with HTTPS. Set the Meta WhatsApp callback URL to `https://your-host/webhook`.
-5. Enter the same verify token, verify the callback and subscribe to the `messages` field. Ensure the app is subscribed to your WhatsApp Business Account.
-6. Send `hi` to the configured WhatsApp number from an allowed test recipient. Select a button and send a sample invoice photo or PDF.
 
-## Deploy on Render
+Run `npm start`. Expose the port through an HTTPS tunnel. Set the Meta WhatsApp callback URL to `https://your-host/webhook`, enter the matching verify token and subscribe to messages. Ensure the app is subscribed to your WhatsApp Business Account.
 
-1. In the web service's Environment settings, set `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `META_APP_SECRET`, `WEBHOOK_VERIFY_TOKEN` and `GRAPH_API_VERSION`. Leave `PORT` to Render. Keep `.env` out of Git.
-2. Use `npm ci` as the build command and `npm start` as the start command. The server reads environment variables directly and loads a local `.env` only if present.
-3. Use `https://<your-service>.onrender.com/webhook` as the Meta callback URL. Opening the site root returns 404 by design.
-
-## Copy uploads to a PC
-
-Back up any existing Render uploads before redeploying. Render's default filesystem is temporary. For durable storage, mount a persistent disk at the server's `received/` directory.
-
-1. Create a private `.env.sync` in the project directory on your PC. Set `UPLOAD_SYNC_URL` to your HTTPS service origin and `UPLOAD_SYNC_TOKEN` to 64 random lowercase hexadecimal characters. Generate a token with `node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"`. Keep this file out of Git.
-2. Set the same `UPLOAD_SYNC_TOKEN` in Render's Environment settings and deploy the updated code. Anyone with this token can download all invoice images and PDFs. Without a valid configured token the download route stays disabled.
-3. Run `npm run sync` on your PC for one download or `npm run sync -- --watch` to check every minute until Ctrl+C. Polling can keep a Render service awake. The PC must be online during sync.
-
-Files go into the local `received/` directory. Sync skips existing filenames and leaves remote copies intact. It excludes OCR output and SQLite records. Files lost on Render before a sync cannot be recovered through this command.
-
-## Starter limits
-
-Sessions and message IDs stay in memory for about 30 minutes. Restarting clears both. Use shared persistent storage before running multiple instances.
-
-See [Meta's text message request](https://www.postman.com/meta/whatsapp-business-platform/request/8gvd47s/send-text-message) for the outbound API format.
+Legacy upload sync and the standalone Tesseract CLI are separate utilities. The manual WhatsApp workflow uses neither.

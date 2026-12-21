@@ -1,8 +1,9 @@
 import { createServer } from 'node:http'
 import { createHmac, timingSafeEqual } from 'node:crypto'
-import { replyFor } from './bot.js'
-import { saveInvoice } from './media.js'
-import { queueExtraction } from './extraction.js'
+import { join } from 'node:path'
+import { replyFor, review, text } from './bot.js'
+import { parseInvoice, storeInvoice } from './invoices.js'
+import { queueExtraction, waitForInvoice } from './extraction.js'
 import { serveUploads } from './uploads.js'
 
 function validSignature(body, signature, secret) {
@@ -11,11 +12,50 @@ function validSignature(body, signature, secret) {
   return timingSafeEqual(expected, Buffer.from(signature.slice(7), 'hex'))
 }
 
-export function createWebhook(config, send, save = saveInvoice, extract = queueExtraction) {
+export function createWebhook(config, send, {
+  directory = join(import.meta.dirname, 'received'), extract = queueExtraction, interval
+} = {}) {
   const sessions = new Map()
   const processed = new Map()
   const pending = new Map()
   const ttl = 30 * 60_000
+
+  async function serialize(from, action) {
+    const task = (pending.get(from) ?? Promise.resolve()).catch(() => {}).then(action)
+    pending.set(from, task)
+    try {
+      await task
+    } finally {
+      if (pending.get(from) === task) pending.delete(from)
+    }
+  }
+
+  async function processFile(from, state) {
+    const active = () => {
+      const session = sessions.get(from)
+      return session?.state === state && session.expiry > Date.now()
+    }
+    let reply
+    try {
+      const path = await waitForInvoice(directory, state.key, active, interval)
+      if (!path || !active()) return
+      const raw = await extract(path, active)
+      if (!active()) return
+      const fields = parseInvoice(raw, state.type)
+      if (fields.name?.length > 300) fields.name = null
+      if (fields.amount?.length > 22) fields.amount = null
+      reply = review({ path, type: state.type, raw, ...fields })
+    } catch (error) {
+      console.error('Invoice extraction failed:', state.key, error.code ?? error.name)
+      reply = text('Could not read this invoice. Nothing saved. Send hi to retry.')
+    }
+    await serialize(from, async () => {
+      if (!active()) return
+      await send(from, reply.message)
+      if (reply.state) sessions.set(from, { state: reply.state, expiry: Date.now() + ttl })
+      else sessions.delete(from)
+    })
+  }
   const server = createServer(async (req, res) => {
     function finish(status, body = '') {
       res.writeHead(status, { 'Content-Type': 'text/plain' })
@@ -67,29 +107,34 @@ export function createWebhook(config, send, save = saveInvoice, extract = queueE
             const { id, from } = message
             if (!id || !from) continue
             // Serialize deliveries for each sender, including concurrent retries.
-            const task = (pending.get(from) ?? Promise.resolve()).then(async () => {
+            await serialize(from, async () => {
               if (processed.has(id)) return
               const session = sessions.get(from)
               const reply = replyFor(message, session?.expiry > Date.now() ? session.state : null)
               if (reply) {
                 console.info('Preparing WhatsApp reply')
-                if (reply.attachment) {
-                  const path = await save(config, reply.attachment, id)
-                  extract(path, session.state)
+                if (reply.approved) {
+                  const { path, type, raw } = reply.approved
+                  if (!storeInvoice(path, type, raw, reply.approved)) {
+                    reply.message = text('Invoice already saved.').message
+                  }
+                  // A failed WhatsApp confirmation cannot undo a committed approval.
+                  sessions.delete(from)
                 }
                 await send(from, reply.message)
                 console.info('Meta accepted WhatsApp reply')
                 if (reply.state) sessions.set(from, { state: reply.state, expiry: Date.now() + ttl })
                 else sessions.delete(from)
+                if (reply.state?.phase === 'waiting' && reply.state !== session.state) {
+                  console.info('Place invoice in received with filename', reply.state.key, 'and original extension')
+                  processFile(from, reply.state).catch(() => {
+                    if (sessions.get(from)?.state === reply.state) sessions.delete(from)
+                    console.error('Failed to deliver invoice review')
+                  })
+                }
               } else console.info('No reply matched this message')
               processed.set(id, Date.now() + ttl)
             })
-            pending.set(from, task)
-            try {
-              await task
-            } finally {
-              if (pending.get(from) === task) pending.delete(from)
-            }
           }
         }
       }
@@ -105,6 +150,9 @@ export function createWebhook(config, send, save = saveInvoice, extract = queueE
     for (const [from, session] of sessions) if (session.expiry <= now) sessions.delete(from)
     for (const [id, expiry] of processed) if (expiry <= now) processed.delete(id)
   }, 60_000).unref()
-  server.on('close', () => clearInterval(cleanup))
+  server.on('close', () => {
+    sessions.clear()
+    clearInterval(cleanup)
+  })
   return server
 }

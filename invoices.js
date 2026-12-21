@@ -47,14 +47,14 @@ export function parseInvoice(text, type) {
   return { name: name ?? null, amount, date }
 }
 
-export function storeInvoice(path, type, text) {
-  const { name, amount, date } = parseInvoice(text, type)
+export function storeInvoice(path, type, text, fields = parseInvoice(text, type)) {
+  const { name, amount, date } = fields
   const db = openInvoices(dirname(path))
   try {
-    db.prepare(
+    return db.prepare(
       'INSERT INTO invoices (source, name, amount, date, type, extracted_text) ' +
       'VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(source) DO NOTHING'
-    ).run(basename(path), name, amount, date, type, text)
+    ).run(basename(path), name, amount, date, type, text).changes
   } finally {
     db.close()
   }

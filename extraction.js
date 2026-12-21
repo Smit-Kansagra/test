@@ -1,35 +1,46 @@
 import { execFile } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
-import { readFile, rename, rm } from 'node:fs/promises'
-import { storeInvoice } from './invoices.js'
-import { fileURLToPath } from 'node:url'
+import { readdir, lstat } from 'node:fs/promises'
+import { join, parse } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 
 const run = promisify(execFile)
-const script = fileURLToPath(new URL('./ocr.js', import.meta.url))
 let pending = Promise.resolve()
 
-export async function extractInvoice(path) {
-  const output = path + '.txt'
-  const temporary = output + '.' + randomUUID() + '.part'
-  try {
-    await run(process.execPath, ['--max-old-space-size=256', script, path, temporary], {
-      windowsHide: true, timeout: 120_000, killSignal: 'SIGKILL'
-    })
-    await rename(temporary, output)
-    return output
-  } finally {
-    await rm(temporary, { force: true })
+export async function waitForInvoice(directory, key, active, interval = 1500) {
+  let previous
+  while (active()) {
+    const entries = await readdir(directory, { withFileTypes: true })
+    const matches = entries.filter(entry => entry.isFile() && parse(entry.name).name === key
+      && /\.(jpe?g|png|pdf)$/i.test(entry.name))
+    if (matches.length > 1) throw new Error('Multiple files for this invoice')
+    if (matches.length) {
+      const path = join(directory, matches[0].name)
+      const { size, mtimeMs } = await lstat(path)
+      const version = JSON.stringify([path, size, mtimeMs])
+      if (size && version === previous) return path
+      previous = version
+    } else previous = undefined
+    await delay(interval, undefined, { ref: false })
   }
 }
 
+export async function extractInvoice(path) {
+  const file = await lstat(path)
+  if (!file.isFile() || file.size > 25 * 1024 * 1024) throw new Error('Invalid invoice file or size')
+  const { stdout } = await run(process.env.OCR_PYTHON || 'python',
+    ['-B', join(import.meta.dirname, 'paddle_ocr.py'), path], {
+      windowsHide: true, timeout: 600_000, killSignal: 'SIGKILL',
+      env: { ...process.env, HF_HUB_OFFLINE: '1' }, maxBuffer: 4 * 1024 * 1024
+    })
+  const text = JSON.parse(stdout)
+  if (!text.trim()) throw new Error('No readable text')
+  return text
+}
+
 // Keep OCR off the webhook request and run only one model at a time.
-export function queueExtraction(path, type) {
-  pending = pending.then(async () => {
-    const output = await extractInvoice(path)
-    storeInvoice(path, type, await readFile(output, 'utf8'))
-  }).catch(error => {
-    console.error('Invoice extraction or storage failed. Original retained:', path, error.code)
-  })
-  return pending
+export function queueExtraction(path, active) {
+  const job = pending.then(() => active() ? extractInvoice(path) : undefined)
+  pending = job.catch(() => {})
+  return job
 }

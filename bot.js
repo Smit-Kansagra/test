@@ -1,16 +1,20 @@
-const choices = ['Purchase', 'Sell', 'Return']
+import { randomBytes } from 'node:crypto'
+import { parseInvoice } from './invoices.js'
 
-function menu(body) {
+const choices = ['Purchase', 'Sell', 'Return']
+const token = () => randomBytes(8).toString('hex')
+
+function buttons(state, body, titles, suffix = '') {
   return {
-    state: 'menu',
+    state,
     message: {
       type: 'interactive',
       interactive: {
         type: 'button',
         body: { text: body },
         action: {
-          buttons: choices.map(title => ({
-            type: 'reply', reply: { id: title.toLowerCase(), title }
+          buttons: titles.map(title => ({
+            type: 'reply', reply: { id: title.toLowerCase() + suffix, title }
           }))
         }
       }
@@ -18,30 +22,70 @@ function menu(body) {
   }
 }
 
-function text(body, state = null) {
+export function text(body, state = null) {
   return { state, message: { type: 'text', text: { body } } }
+}
+
+export function review(draft) {
+  const { type, name, amount, date } = draft
+  const version = token()
+  return buttons({ ...draft, phase: 'review', version }, [
+    'Check your invoice',
+    'Type: ' + type,
+    'Name: ' + (name ?? 'Unknown'),
+    'Amount: ' + (amount ?? 'Unknown'),
+    'Date: ' + (date ?? 'Unknown'),
+    '',
+    'To make changes, reply with one field per line, e.g. Name: Ravi, Amount: 120.50 or Date: 2026-12-21.',
+    'Approve saves the displayed values. Unknown fields stay blank.'
+  ].join('\n'), ['Approve', 'Not approve'], ':' + version)
+}
+
+function edit(state, body) {
+  const draft = { ...state }
+  const invalid = () => text('No changes made. Send Name: Ravi, Amount: 120.50 or Date: YYYY-MM-DD, one per line.', state)
+  for (const line of body.split(/\r?\n/)) {
+    const match = line.match(/^(name|amount|date):\s*(.+)$/i)
+    if (!match) return invalid()
+    const field = match[1].toLowerCase()
+    const value = match[2].trim()
+    if (field === 'name' && value && value.length <= 300) draft.name = value
+    else if (field === 'amount' && /^-?\d{1,18}(\.\d{1,2})?$/.test(value)) {
+      draft.amount = parseInvoice('Amount: ' + value, state.type).amount
+    } else if (field === 'date' && /^\d{4}-\d\d-\d\d$/.test(value)
+      && parseInvoice('Date: ' + value, state.type).date === value) draft.date = value
+    else return invalid()
+  }
+  return review(draft)
 }
 
 export function replyFor(message, state) {
   const { type, interactive } = message
-  const input = type === 'text' && typeof message.text?.body === 'string'
-    ? message.text.body.trim().toLowerCase() : ''
-  if (input === 'hi') return menu('Hello! How can I help you?')
+  const body = type === 'text' && typeof message.text?.body === 'string' ? message.text.body.trim() : ''
+  const input = body.toLowerCase()
+  if (input === 'hi') return buttons('menu', 'Hello! How can I help you?', choices)
   if (!state) return null
   if (input === 'bye') return text('Goodbye!')
-
   const button = type === 'interactive' && interactive?.type === 'button_reply'
-  if (!button && !input && type !== 'image' && type !== 'document') return null
   const id = button ? interactive.button_reply?.id : input
-  const choice = choices.find(title => title.toLowerCase() === id)
-  if (choice) return text(`${choice} selected. Please upload a photo or PDF of your invoice.`, choice)
-  if (state === 'menu') return menu('Please choose Purchase, Sell, or Return.')
-
-  const photo = type === 'image' && message.image?.id
-  const pdf = type === 'document' && message.document?.id && message.document.mime_type === 'application/pdf'
-  if (photo || pdf) return {
-    ...text(`Invoice attachment received for ${state}. Send hi to start again.`),
-    attachment: message[type]
+  if (state.phase === 'review') {
+    if (button && id === 'approve:' + state.version) {
+      return { ...text('Invoice saved. Send hi to start again.'), approved: state }
+    }
+    if (button && id === 'not approve:' + state.version) {
+      return text('Invoice discarded. Nothing saved. Send hi to start again.')
+    }
+    return body ? edit(state, body) : text('Use the buttons on your latest review.', state)
   }
-  return text('Please upload your invoice as a photo or PDF, or reply bye to cancel.', state)
+  if (state.phase === 'waiting') {
+    const photo = type === 'image' && message.image?.id
+    const pdf = type === 'document' && message.document?.id && message.document.mime_type === 'application/pdf'
+    if (photo || pdf) return text(`Bill received for ${state.type}. We're processing your bill. Reference: ${state.key}`, state)
+    return text('Waiting for your invoice photo or PDF. Reference: ' + state.key, state)
+  }
+  const choice = choices.find(title => title.toLowerCase() === id)
+  if (!choice) return buttons('menu', 'Please choose Purchase, Sell, or Return.', choices)
+  const key = token()
+  return text(`${choice} selected. Please upload a photo or PDF of your invoice. Reference: ${key}`,
+    { phase: 'waiting', type: choice, key })
 }

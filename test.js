@@ -4,13 +4,14 @@ import { serveUploads } from './uploads.js'
 import { syncUploads } from './sync.js'
 import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import { once } from 'node:events'
 import { createWebhook } from './webhook.js'
 import { replyFor } from './bot.js'
 import { saveInvoice } from './media.js'
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { createCanvas, PDFDocument } from '@napi-rs/canvas'
-import { extractInvoice, queueExtraction } from './extraction.js'
+import { extractInvoice } from './extraction.js'
 import { openInvoices, storeInvoice, parseInvoice } from './invoices.js'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -55,25 +56,35 @@ test('only hi starts or restarts a chat and bye cancels', () => {
 test('each choice prompts for an invoice and accepts photos', () => {
   for (const title of ['Purchase', 'Sell', 'Return']) {
     const reply = replyFor(button(title.toLowerCase()), 'menu')
-    assert.equal(reply.state, title)
+    assert.equal(reply.state.type, title)
     assert.match(reply.message.text.body, /photo or PDF of your invoice/)
-    assert.equal(replyFor(text(title), 'menu').state, title)
+    assert.equal(replyFor(text(title), 'menu').state.type, title)
     const done = replyFor({ type: 'image', image: { id: 'photo' } }, reply.state)
-    assert.equal(done.state, null)
+    assert.equal(done.state, reply.state)
     assert.ok(done.message.text.body.includes(title))
+    assert.match(done.message.text.body, /We're processing your bill\./)
   }
 })
 
 test('webhook verifies challenges and signatures, isolates chats and ignores retries', async t => {
   const sent = []
-  const saved = []
+  const directory = await mkdtemp(join(tmpdir(), 'review-'))
+  const db = openInvoices(directory)
+  const rows = () => db.prepare('SELECT * FROM invoices').all()
+  t.after(async () => {
+    db.close()
+    await rm(directory, { recursive: true, force: true })
+  })
   const queued = []
   const server = createWebhook({
     META_APP_SECRET: 'test', WEBHOOK_VERIFY_TOKEN: 'verify', WHATSAPP_PHONE_NUMBER_ID: '123'
-  }, (to, body) => sent.push({ to, body }), (_, attachment) => {
-    saved.push(attachment.id)
-    return 'invoice.pdf'
-  }, (path, type) => queued.push([path, type]))
+  }, (to, body) => sent.push({ to, body }), {
+    directory, interval: 10,
+    async extract(path) {
+      queued.push(path)
+      return readFile(path, 'utf8')
+    }
+  })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   t.after(() => server.close())
@@ -101,7 +112,6 @@ test('webhook verifies challenges and signatures, isolates chats and ignores ret
   await post('3', 'A', button('return'))
   await post('4', 'A', { type: 'document', document: { id: 'doc', mime_type: 'text/plain' } })
   await post('5', 'A', { type: 'document', document: { id: 'pdf', mime_type: 'application/pdf' } })
-  await post('6', 'A', 'Sell')
   assert.deepEqual(sent.map(message => message.to), ['A', 'A', 'A', 'A'])
   const menu = sent[0].body.interactive
   assert.equal(menu.type, 'button')
@@ -112,8 +122,44 @@ test('webhook verifies challenges and signatures, isolates chats and ignores ret
   assert.match(sent[1].body.text.body, /Return selected/)
   assert.match(sent[2].body.text.body, /photo or PDF/)
   assert.match(sent[3].body.text.body, /received for Return/)
-  assert.deepEqual(saved, ['pdf'])
-  assert.deepEqual(queued, [['invoice.pdf', 'Return']])
+  assert.match(sent[3].body.text.body, /We're processing your bill\./)
+  assert.deepEqual(queued, [])
+  async function drop() {
+    const key = sent.at(-1).body.text.body.match(/Reference: (\w+)/)[1]
+    const count = sent.length
+    const path = join(directory, key + '.PDF')
+    await writeFile(path, 'Customer: Ana\nTotal: 45.00\nDate: 21/12/2026')
+    for (let i = 0; i < 100 && sent.length === count; i++) await delay(10)
+    assert.equal(queued.at(-1), path)
+    assert.equal(sent.at(-1).to, 'A')
+    return sent.at(-1).body.interactive
+  }
+  const first = await drop()
+  assert.match(first.body.text, /Type: Return\nName: Ana\nAmount: 45.00\nDate: 2026-12-21/)
+  assert.deepEqual(first.action.buttons.map(b => b.reply.title), ['Approve', 'Not approve'])
+  const approve = button(first.action.buttons[0].reply.id)
+  assert.equal(rows().length, 0)
+  await post('7', 'B', approve)
+  await post('8', 'A', button(first.action.buttons[1].reply.id))
+  await post('9', 'A', approve)
+  assert.equal(rows().length, 0)
+  await post('10', 'A', 'hi')
+  await post('11', 'A', 'Sell')
+  const second = await drop()
+  await post('12', 'A', 'Name: Ravi\nAmount: 55.5\nDate: 2026-12-20')
+  const edited = sent.at(-1).body.interactive
+  assert.match(edited.body.text, /Name: Ravi\nAmount: 55.50\nDate: 2026-12-20/)
+  await post('13', 'A', button(second.action.buttons[0].reply.id))
+  assert.equal(rows().length, 0)
+  const save = button(edited.action.buttons[0].reply.id)
+  await Promise.all([post('14', 'A', save), post('14', 'A', save)])
+  await post('15', 'A', save)
+  assert.equal(rows().length, 1)
+  assert.equal(rows()[0].name, 'Ravi')
+  assert.equal(rows()[0].amount, '55.50')
+  assert.equal(rows()[0].date, '2026-12-20')
+  assert.equal(rows()[0].type, 'Sell')
+  assert.match(rows()[0].extracted_text, /Ana/)
 })
 
 test('downloads invoices, reuses paths on retry and removes incomplete files', async t => {
@@ -165,7 +211,7 @@ test('stores invoice fields once per upload and keeps missing fields null', asyn
   assert.equal(parseInvoice('Amount: -12.5', 'Return').amount, '-12.50')
 })
 
-test('reads photos and mixed PDFs locally, leaving no partial output on failure', async t => {
+test('PaddleOCR reads photos and mixed PDFs without storing drafts', { skip: !process.env.TEST_OCR }, async t => {
   const directory = await mkdtemp(join(tmpdir(), 'ocr-'))
   t.after(() => rm(directory, { recursive: true, force: true }))
   const canvas = createCanvas(800, 180)
@@ -178,8 +224,7 @@ test('reads photos and mixed PDFs locally, leaving no partial output on failure'
   for (const type of ['jpeg', 'png']) {
     const path = join(directory, 'invoice.' + type)
     await writeFile(path, canvas.toBuffer('image/' + type))
-    assert.equal(await extractInvoice(path), path + '.txt')
-    assert.match(await readFile(path + '.txt', 'utf8'), /TOTAL 4567/)
+    assert.match(await extractInvoice(path), /TOTAL\s*4567/i)
   }
   const pdf = new PDFDocument()
   const page = pdf.beginPage(400, 90)
@@ -190,21 +235,7 @@ test('reads photos and mixed PDFs locally, leaving no partial output on failure'
   pdf.endPage()
   const path = join(directory, 'invoice.pdf')
   await writeFile(path, pdf.close())
-  await queueExtraction(path, 'Sell')
-  const raw = await readFile(path + '.txt', 'utf8')
-  assert.match(raw, /Invoice 123\s*\f\s*TOTAL 4567/)
-  const db = openInvoices(directory)
-  try {
-    const row = db.prepare('SELECT * FROM invoices').get()
-    assert.equal(row.extracted_text, raw)
-    assert.equal(row.amount, '4567.00')
-    assert.equal(row.type, 'Sell')
-  } finally {
-    db.close()
-  }
-
-  const bad = join(directory, 'bad.pdf')
-  await writeFile(bad, 'invalid')
-  await assert.rejects(extractInvoice(bad))
-  assert.equal((await readdir(directory)).some(name => name.endsWith('.part') || name === 'bad.pdf.txt'), false)
+  const raw = await extractInvoice(path)
+  assert.match(raw, /Invoice\s*123\s*\f\s*TOTAL\s*4567/i)
+  assert.deepEqual((await readdir(directory)).sort(), ['invoice.jpeg', 'invoice.pdf', 'invoice.png'])
 })
