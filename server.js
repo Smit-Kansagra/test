@@ -30,7 +30,9 @@ async function send(to, message) {
     signal: AbortSignal.timeout(8000)
   })
   if (!response.ok) {
-    console.error('Meta returned HTTP', response.status)
+    const data = await response.json().catch(() => null)
+    const code = data?.error?.code
+    console.error('Meta returned HTTP', response.status, 'Meta code', Number.isInteger(code) ? code : 'unknown')
     throw new Error('Message delivery failed')
   }
 }

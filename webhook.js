@@ -29,6 +29,7 @@ export function createWebhook(config, send, save = saveInvoice) {
     }
     if (req.method !== 'POST') return finish(405)
 
+    console.info('Webhook POST received')
     try {
       const chunks = []
       let size = 0
@@ -39,12 +40,24 @@ export function createWebhook(config, send, save = saveInvoice) {
       }
       const body = Buffer.concat(chunks)
       if (!validSignature(body, req.headers['x-hub-signature-256'], config.META_APP_SECRET)) {
+        console.warn('Invalid webhook signature. Check META_APP_SECRET.')
         return finish(403)
       }
       const payload = JSON.parse(body.toString())
       for (const entry of payload.entry ?? []) {
         for (const { value } of entry.changes ?? []) {
-          if (value?.metadata?.phone_number_id !== config.WHATSAPP_PHONE_NUMBER_ID) continue
+          if (value?.metadata?.phone_number_id !== config.WHATSAPP_PHONE_NUMBER_ID) {
+            console.warn('Webhook skipped. Check WHATSAPP_PHONE_NUMBER_ID.')
+            continue
+          }
+          for (const status of value.statuses ?? []) {
+            if (status.status === 'failed') {
+              const code = status.errors?.[0]?.code
+              console.error('WhatsApp delivery failed. Meta code', Number.isInteger(code) ? code : 'unknown')
+            } else if (['sent', 'delivered', 'read'].includes(status.status)) {
+              console.info('WhatsApp message', status.status)
+            }
+          }
           for (const message of value.messages ?? []) {
             const { id, from } = message
             if (!id || !from) continue
@@ -54,11 +67,13 @@ export function createWebhook(config, send, save = saveInvoice) {
               const session = sessions.get(from)
               const reply = replyFor(message, session?.expiry > Date.now() ? session.state : null)
               if (reply) {
+                console.info('Preparing WhatsApp reply')
                 if (reply.attachment) await save(config, reply.attachment, id)
                 await send(from, reply.message)
+                console.info('Meta accepted WhatsApp reply')
                 if (reply.state) sessions.set(from, { state: reply.state, expiry: Date.now() + ttl })
                 else sessions.delete(from)
-              }
+              } else console.info('No reply matched this message')
               processed.set(id, Date.now() + ttl)
             })
             pending.set(from, task)
