@@ -1,0 +1,85 @@
+import { createServer } from 'node:http'
+import { createHmac, timingSafeEqual } from 'node:crypto'
+import { replyFor } from './bot.js'
+
+function validSignature(body, signature, secret) {
+  if (!/^sha256=[a-f0-9]{64}$/.test(signature)) return false
+  const expected = createHmac('sha256', secret).update(body).digest()
+  return timingSafeEqual(expected, Buffer.from(signature.slice(7), 'hex'))
+}
+
+export function createWebhook(config, send) {
+  const sessions = new Map()
+  const processed = new Map()
+  const pending = new Map()
+  const ttl = 30 * 60_000
+  const server = createServer(async (req, res) => {
+    function finish(status, body = '') {
+      res.writeHead(status, { 'Content-Type': 'text/plain' })
+      res.end(body)
+    }
+    const { pathname, searchParams } = new URL(req.url, 'http://localhost')
+    if (pathname !== '/webhook') return finish(404)
+    if (req.method === 'GET') {
+      const verified = searchParams.get('hub.mode') === 'subscribe'
+        && searchParams.get('hub.verify_token') === config.WEBHOOK_VERIFY_TOKEN
+        && searchParams.has('hub.challenge')
+      return verified ? finish(200, searchParams.get('hub.challenge')) : finish(403)
+    }
+    if (req.method !== 'POST') return finish(405)
+
+    try {
+      const chunks = []
+      let size = 0
+      for await (const chunk of req) {
+        size += chunk.length
+        if (size > 1024 * 1024) return finish(413)
+        chunks.push(chunk)
+      }
+      const body = Buffer.concat(chunks)
+      if (!validSignature(body, req.headers['x-hub-signature-256'], config.META_APP_SECRET)) {
+        return finish(403)
+      }
+      const payload = JSON.parse(body.toString())
+      for (const entry of payload.entry ?? []) {
+        for (const { value } of entry.changes ?? []) {
+          if (value?.metadata?.phone_number_id !== config.WHATSAPP_PHONE_NUMBER_ID) continue
+          for (const message of value.messages ?? []) {
+            const { id, from, type, text } = message
+            if (!id || !from || type !== 'text' || typeof text?.body !== 'string') continue
+            // Serialize deliveries for each sender, including concurrent retries.
+            const task = (pending.get(from) ?? Promise.resolve()).then(async () => {
+              if (processed.has(id)) return
+              const input = text.body.trim()
+              const reply = replyFor(input, sessions.get(from) > Date.now())
+              if (reply) {
+                await send(from, reply.text)
+                if (reply.active) sessions.set(from, Date.now() + ttl)
+                else sessions.delete(from)
+              }
+              processed.set(id, Date.now() + ttl)
+            })
+            pending.set(from, task)
+            try {
+              await task
+            } finally {
+              if (pending.get(from) === task) pending.delete(from)
+            }
+          }
+        }
+      }
+      finish(200)
+    } catch (error) {
+      if (error instanceof SyntaxError) return finish(400)
+      console.error('Webhook processing failed. Check connectivity and Meta credentials.')
+      finish(502)
+    }
+  })
+  const cleanup = setInterval(() => {
+    for (const map of [sessions, processed]) {
+      for (const [key, expiry] of map) if (expiry <= Date.now()) map.delete(key)
+    }
+  }, 60_000).unref()
+  server.on('close', () => clearInterval(cleanup))
+  return server
+}
