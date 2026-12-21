@@ -61,9 +61,9 @@ test('each choice prompts for an invoice and accepts photos', () => {
     assert.match(reply.message.text.body, /photo or PDF of your invoice/)
     assert.equal(replyFor(text(title), 'menu').state.type, title)
     const done = replyFor({ type: 'image', image: { id: 'photo' } }, reply.state)
-    assert.equal(done.state, reply.state)
+    assert.equal(done.state.attachment.id, 'photo')
     assert.ok(done.message.text.body.includes(title))
-    assert.match(done.message.text.body, /Waiting for the local file/)
+    assert.match(done.message.text.body, /processing your bill/)
   }
 })
 
@@ -81,7 +81,14 @@ test('webhook verifies challenges and signatures, isolates chats and ignores ret
   const server = createWebhook({
     META_APP_SECRET: 'test', WEBHOOK_VERIFY_TOKEN: 'verify', WHATSAPP_PHONE_NUMBER_ID: '123'
   }, (to, body) => sent.push({ to, body }), {
-    directory, interval: 10,
+    directory,
+    download(config, attachment, id, folder) {
+      const raw = 'Customer: Ana\nTotal: 45.00\nDate: 21/12/2026' + (id === 'long' ? '\n' + 'item '.repeat(1100) : '')
+      return saveInvoice({ ...config, GRAPH_API_VERSION: 'v24.0' }, attachment, id, folder,
+        async url => url.hostname === 'graph.facebook.com'
+          ? Response.json({ url: 'https://lookaside.fbsbx.com/test', mime_type: attachment.mime_type })
+          : new Response(raw))
+    },
     async extract(path) {
       queued.push(path)
       return readFile(path, 'utf8')
@@ -112,8 +119,7 @@ test('webhook verifies challenges and signatures, isolates chats and ignores ret
   await post('2', 'B', button('sell'))
   await post('3', 'A', button('return'))
   await post('4', 'A', { type: 'document', document: { id: 'doc', mime_type: 'text/plain' } })
-  await post('5', 'A', { type: 'document', document: { id: 'pdf', mime_type: 'application/pdf' } })
-  assert.deepEqual(sent.map(message => message.to), ['A', 'A', 'A', 'A'])
+  assert.deepEqual(sent.map(message => message.to), ['A', 'A', 'A'])
   const menu = sent[0].body.interactive
   assert.equal(menu.type, 'button')
   assert.equal(menu.body.text, 'Hello! How can I help you?')
@@ -122,26 +128,29 @@ test('webhook verifies challenges and signatures, isolates chats and ignores ret
   })))
   assert.match(sent[1].body.text.body, /Return selected/)
   assert.match(sent[2].body.text.body, /photo or PDF/)
-  assert.match(sent[3].body.text.body, /received for Return/)
-  assert.match(sent[3].body.text.body, /Waiting for the local file/)
   assert.deepEqual(queued, [])
-  async function drop(extra = '') {
-    const key = sent.at(-1).body.text.body.match(/Reference: (\w+)/)[1]
-    const count = sent.length
-    const path = join(directory, key + '.PDF')
+  async function upload(extra = '') {
+    const count = sent.length + 1
+    if (extra) await post('long', 'A', { type: 'image', image: { id: 'photo', mime_type: 'image/jpeg' } })
+    else {
+      await post('5', 'A', { type: 'document', document: { id: 'pdf', mime_type: 'application/pdf' } })
+      await post('5', 'A', { type: 'document', document: { id: 'pdf', mime_type: 'application/pdf' } })
+    }
+    assert.match(sent[count - 1].body.text.body, /processing your bill/)
     const raw = 'Customer: Ana\nTotal: 45.00\nDate: 21/12/2026' + extra
-    await writeFile(path, raw)
     for (let i = 0; i < 100 && !sent.at(-1).body.interactive; i++) await delay(10)
     if (extra) {
       const parts = sent.slice(count, -1)
       assert.ok(parts.every(p => p.to === 'A' && p.body.text.body.length <= 4096))
       assert.equal(parts.map(p => p.body.text.body).join(''), 'PaddleOCR output\n' + raw)
     }
-    assert.equal(queued.at(-1), path)
+    assert.equal(queued.length, extra ? 2 : 1)
+    assert.match(queued.at(-1), extra ? /[a-f0-9]{64}\.jpg$/ : /[a-f0-9]{64}\.pdf$/)
+    assert.equal(await readFile(queued.at(-1), 'utf8'), raw)
     assert.equal(sent.at(-1).to, 'A')
     return sent.at(-1).body.interactive
   }
-  const first = await drop()
+  const first = await upload()
   assert.match(first.body.text, /Type: Return\nName: Ana\nAmount: 45.00\nDate: 2026-12-21/)
   assert.match(first.body.text, /PaddleOCR output\nCustomer: Ana/)
   assert.deepEqual(first.action.buttons.map(b => b.reply.title), ['Changes', 'Approve', 'Not approve'])
@@ -154,7 +163,7 @@ test('webhook verifies challenges and signatures, isolates chats and ignores ret
   assert.equal(rows().length, 0)
   await post('10', 'A', 'hi')
   await post('11', 'A', 'Sell')
-  const second = await drop('\n' + 'item '.repeat(1100))
+  const second = await upload('\n' + 'item '.repeat(1100))
   await post('change', 'A', button(second.action.buttons[0].reply.id))
   assert.match(sent.at(-1).body.text.body, /one per line/)
   await post('12', 'A', 'Name: Ravi\nAmount: 55.5\nDate: 2026-12-20')
@@ -173,7 +182,7 @@ test('webhook verifies challenges and signatures, isolates chats and ignores ret
   assert.match(rows()[0].extracted_text, /Ana/)
 })
 
-test('relay preserves references across restarts and hi cancels only the previous sender job', async t => {
+test('relay preserves chats across restarts and hi cancels only the previous sender job', async t => {
   const root = await mkdtemp(join(tmpdir(), 'relay-'))
   const directory = join(root, 'pc')
   const token = 'a'.repeat(64)
@@ -195,8 +204,13 @@ test('relay preserves references across restarts and hi cancels only the previou
     () => assert.fail('Relay cannot reply'), { directory: join(root, 'remote') }))
   let started
   const pc = () => createWebhook(config, (to, message) => sent.push({ to, message }), {
-    directory, interval: 5,
-    async extract(path, active, signal) {
+    directory,
+    async download(config, attachment, id, folder) {
+      const path = join(folder, id + '.jpg')
+      await writeFile(path, attachment.id)
+      return path
+    },
+    async extract(path, signal) {
       const raw = await readFile(path, 'utf8')
       if (raw === 'cancel') {
         started = signal
@@ -208,7 +222,7 @@ test('relay preserves references across restarts and hi cancels only the previou
   let local = await listen(pc())
   const pull = () => relayOnce(origin, token, local)
   async function post(id, from, body, checkMismatch = false) {
-    const value = { metadata: { phone_number_id: '123' }, messages: [{ id, from, ...text(body) }] }
+    const value = { metadata: { phone_number_id: '123' }, messages: [{ id, from, ...(typeof body === 'string' ? text(body) : body) }] }
     const data = JSON.stringify({ entry: [{ changes: [{ value }] }] })
     const signature = createHmac('sha256', 'test').update(data).digest('hex')
     const response = await fetch(origin + '/webhook', {
@@ -232,35 +246,30 @@ test('relay preserves references across restarts and hi cancels only the previou
     }
     assert.equal(await pull(), true)
   }
-  const key = () => sent.at(-1).message.text.body.match(/Reference: (\w+)/)[1]
+  const photo = id => ({ type: 'image', image: { id } })
   assert.equal((await fetch(origin + '/relay')).status, 401)
   await post('1', 'A', 'hi', true)
   assert.deepEqual(sent[0].message.interactive.action.buttons.map(b => b.reply.title), ['Purchase', 'Sell', 'Return'])
   await post('2', 'A', 'Purchase')
-  const old = key()
   await post('3', 'B', 'hi')
   await post('4', 'B', 'Sell')
-  const other = key()
   await close(servers.at(-1))
   local = await listen(pc())
   await post('1', 'A', 'hi')
   assert.equal(sent.length, 4)
-  await writeFile(join(directory, old + '.jpeg'), 'cancel')
+  await post('cancel', 'A', photo('cancel'))
   for (let i = 0; i < 100 && !started; i++) await delay(10)
   await post('5', 'A', 'hi')
   assert.equal(started.aborted, true)
   await post('6', 'A', 'Return')
-  const current = key()
-  assert.notEqual(current, old)
-  await writeFile(join(directory, current.toUpperCase() + '.JPEG'), 'Customer: Ravi')
-  await writeFile(join(directory, other + '.jpg'), 'Customer: Ana')
-  for (let i = 0; i < 100 && sent.length < 8; i++) await delay(10)
-  assert.equal(sent.length, 8)
-  const reviews = new Map(sent.slice(6).map(({ to, message }) => [to, message.interactive.body.text]))
+  await post('a-photo', 'A', photo('Customer: Ravi'))
+  await post('b-photo', 'B', photo('Customer: Ana'))
+  for (let i = 0; i < 100 && sent.length < 11; i++) await delay(10)
+  assert.equal(sent.length, 11)
+  const reviews = new Map(sent.filter(entry => entry.message.interactive?.body.text.includes('PaddleOCR'))
+    .map(({ to, message }) => [to, message.interactive.body.text]))
   assert.match(reviews.get('A'), /Type: Return\nName: Ravi/)
-  assert.ok(reviews.get('A').includes('Reference: ' + current))
   assert.match(reviews.get('B'), /Type: Sell\nName: Ana/)
-  assert.ok(reviews.get('B').includes('Reference: ' + other))
   assert.equal(await pull(), false)
 })
 

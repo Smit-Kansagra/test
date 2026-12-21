@@ -1,11 +1,10 @@
 import { createServer } from 'node:http'
 import { createHmac, timingSafeEqual } from 'node:crypto'
-import { basename, join, parse } from 'node:path'
-import { watch } from 'node:fs'
-import { lstat } from 'node:fs/promises'
+import { basename, join } from 'node:path'
+import { saveInvoice } from './media.js'
 import { replyFor, review, text } from './bot.js'
 import { openInvoices, parseInvoice, storeInvoice } from './invoices.js'
-import { queueExtraction, waitForInvoice } from './extraction.js'
+import { queueExtraction } from './extraction.js'
 import { serveUploads } from './uploads.js'
 import { createRelay } from './relay.js'
 
@@ -16,7 +15,7 @@ export function validSignature(body, signature, secret) {
 }
 
 export function createWebhook(config, send, {
-  directory = join(import.meta.dirname, 'received'), extract = queueExtraction, interval
+  directory = join(import.meta.dirname, 'received'), extract = queueExtraction, download = saveInvoice
 } = {}) {
   const sessions = new Map()
   const pending = new Map()
@@ -46,10 +45,11 @@ export function createWebhook(config, send, {
     sessions.set(from, { state, expiry, controller })
   }
 
-  function startWaiting(from, state) {
-    console.info('Place invoice in received with filename', state.key, 'and original extension')
-    processFile(from, state).catch(() => {
-      if (sessions.get(from)?.state === state) setSession(from, null)
+  function startProcessing(from, state) {
+    const { signal } = sessions.get(from).controller
+    processFile(from, state, signal).catch(() => {
+      if (signal.aborted) return
+      setSession(from, null)
       console.error('Failed to deliver invoice review')
     })
   }
@@ -64,35 +64,37 @@ export function createWebhook(config, send, {
     }
   }
 
-  async function processFile(from, state) {
-    const active = () => {
-      const session = sessions.get(from)
-      return session?.state === state && session.expiry > Date.now()
-    }
+  async function processFile(from, state, signal) {
     let reply
     try {
-      const path = await waitForInvoice(directory, state.key, active, interval)
-      if (!path || !active()) return
-      state.processing = true
-      setSession(from, state)
+      if (!state.path) {
+        const path = await download(config, state.attachment, state.messageId, directory)
+        if (signal.aborted) return
+        state.path = path
+        delete state.attachment
+        setSession(from, state)
+      }
+      const path = state.path
       console.info('Invoice stored in received:', basename(path), 'Queued for PaddleOCR.')
-      const raw = await extract(path, active, sessions.get(from).controller.signal)
-      if (raw) console.info('PaddleOCR completed successfully:', basename(path))
-      if (!active()) return
+      const raw = await extract(path, signal)
+      if (signal.aborted) return
+      console.info('PaddleOCR completed successfully:', basename(path))
       const fields = parseInvoice(raw, state.type)
       if (fields.name?.length > 300) fields.name = null
       if (fields.amount?.length > 22) fields.amount = null
-      reply = review({ key: state.key, path, type: state.type, raw, ...fields })
+      reply = review({ path, type: state.type, raw, ...fields })
     } catch (error) {
-      if (!active()) return
-      console.error('Invoice extraction failed:', state.key, error.code ?? error.name)
-      reply = text('Could not read this invoice. Nothing saved. Send hi to retry.')
+      if (signal.aborted) return
+      console.error(state.path ? 'Invoice extraction failed' : 'Invoice download failed', error.code ?? error.name)
+      reply = text(state.path ? 'Could not read this invoice. Send hi to retry.'
+        : 'Could not download this invoice. Please send the photo or PDF again.',
+        state.path ? null : { phase: 'waiting', type: state.type })
     }
     await serialize(from, async () => {
-      if (!active()) return
+      if (signal.aborted) return
       for (const part of reply.parts ?? []) await send(from, text(part).message)
       await send(from, reply.message)
-      if (reply.state) console.info('Meta accepted WhatsApp invoice review:', state.key)
+      if (reply.state) console.info('Meta accepted WhatsApp invoice review:', basename(state.path))
       setSession(from, reply.state)
     })
   }
@@ -172,8 +174,8 @@ export function createWebhook(config, send, {
                 await send(from, reply.message)
                 console.info('Meta accepted WhatsApp reply')
                 if (reply.state && reply.state !== 'menu') setSession(from, reply.state)
-                if (reply.state?.phase === 'waiting' && reply.state !== session?.state) {
-                  startWaiting(from, reply.state)
+                if (reply.state?.processing && reply.state !== session?.state) {
+                  startProcessing(from, reply.state)
                 }
               } else console.info('No reply matched this message')
               remember.run(id, Date.now() + ttl)
@@ -193,7 +195,6 @@ export function createWebhook(config, send, {
       finish(502)
     }
   })
-  // Report unmatched drops without guessing which chat owns the invoice.
   server.once('listening', () => {
     if (relay) return
     for (const row of db.prepare('SELECT * FROM chat_sessions').all()) {
@@ -203,24 +204,9 @@ export function createWebhook(config, send, {
         continue
       }
       sessions.set(row.sender, { state, expiry: row.expiry ?? Infinity, controller: new AbortController() })
-      if (state.phase === 'waiting') startWaiting(row.sender, state)
+      if (state.processing && (state.path || state.attachment)) startProcessing(row.sender, state)
+      else if (state.processing) setSession(row.sender, { phase: 'waiting', type: state.type })
     }
-    const warn = () => console.warn('Folder notifications unavailable. Matching invoices will still be checked.')
-    try {
-      const watcher = watch(directory, (event, name) => {
-        if (event !== 'rename' || !name || !/\.(jpe?g|png|pdf)$/i.test(name)) return
-        const key = parse(name).name.toLowerCase()
-        for (const { state, expiry } of sessions.values()) {
-          if (state.key === key && expiry > Date.now()) return
-        }
-        lstat(join(directory, name)).then(file => {
-          if (file.isFile()) console.warn('File stored in received:', JSON.stringify(name),
-            'No active local reference. Check that this PC receives WhatsApp events, then send hi and use the new reference.')
-        }).catch(error => { if (error.code !== 'ENOENT') warn() })
-      })
-      watcher.on('error', warn)
-      server.once('close', () => watcher.close())
-    } catch { warn() }
   })
   const cleanup = setInterval(() => {
     const now = Date.now()

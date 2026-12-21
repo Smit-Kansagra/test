@@ -31,7 +31,6 @@ export function review(draft) {
   const version = token()
   const summary = [
     'Check your invoice',
-    'Reference: ' + draft.key,
     'Type: ' + type,
     'Name: ' + (name ?? 'Unknown'),
     'Amount: ' + (amount ?? 'Unknown'),
@@ -92,15 +91,20 @@ export function replyFor(message, state) {
     return body ? edit(state, body) : text('Use the buttons on your latest review.', state)
   }
   if (state.phase === 'waiting') {
-    if (state.processing) return text('Your invoice is queued or being read by PaddleOCR. Reference: ' + state.key, state)
+    if (state.processing) return text('Your invoice is downloading or being read by PaddleOCR.', state)
     const photo = type === 'image' && message.image?.id
     const pdf = type === 'document' && message.document?.id && message.document.mime_type === 'application/pdf'
-    if (photo || pdf) return text(`Bill received for ${state.type}. Waiting for the local file in received. Reference: ${state.key}`, state)
-    return text('Waiting for your invoice photo or PDF. Reference: ' + state.key, state)
+    if (photo || pdf) {
+      const { id, mime_type } = message[type]
+      return text(`Bill received for ${state.type}. We're processing your bill.`, {
+        phase: 'waiting', type: state.type, processing: true,
+        attachment: { id, mime_type }, messageId: message.id
+      })
+    }
+    return text('Please send your invoice as a photo or PDF.', state)
   }
   const choice = choices.find(title => title.toLowerCase() === id)
   if (!choice) return buttons('menu', 'Please choose Purchase, Sell, or Return.', choices)
-  const key = token()
-  return text(`${choice} selected. Please upload a photo or PDF of your invoice. Reference: ${key}`,
-    { phase: 'waiting', type: choice, key })
+  return text(`${choice} selected. Please upload a photo or PDF of your invoice.`,
+    { phase: 'waiting', type: choice })
 }
